@@ -50,6 +50,7 @@ func _ready() -> void:
 	set_anchors_preset(Control.PRESET_FULL_RECT)
 	_build_ui()
 	_build_sounds()
+	_build_weather()
 	if DisplayServer.has_feature(DisplayServer.FEATURE_TEXT_TO_SPEECH):
 		var voices := DisplayServer.tts_get_voices_for_language("en")
 		if voices.size() > 0:
@@ -156,11 +157,6 @@ func _set_buttons(on: bool) -> void:
 	for b in buttons:
 		b.disabled = not on
 
-func _say(text: String) -> void:
-	log_label.append_text(text + "\n\n")
-	if speak_on and voice_id != "":
-		DisplayServer.tts_speak(_plain(text), voice_id)
-
 
 func _plain(text: String) -> String:
 	var re := RegEx.new()
@@ -180,6 +176,9 @@ func _new_game() -> void:
 	var v: Dictionary = Vehicles.LIST.pick_random()
 	car = v["name"]
 	player.pitch_scale = v["pitch"]
+	
+	var story: Dictionary = STORIES.pick_random()
+	parts[story["bad"]] = false
 	while true:
 		for p in ["battery", "fuel", "spark", "filter"]:
 			parts[p] = randi() % 2 == 0
@@ -195,8 +194,10 @@ func _new_game() -> void:
 	over = false
 	power_bar.value = power
 	_say("[b]=== WILL IT START? ===[/b]")
-	_say("You're in a dusty barn. In the corner sits a [b]%s[/b]. Birds live in it. The owner swears \"it ran when parked.\"" % car)
+	_say("In front of you sits a [b]%s[/b]." % car)
+	_say(story["text"])
 	_say("Your bag: jump pack, gas can, spare spark plugs. Check the parts, fix what's broken, then turn the key.")
+	_new_weather()
 
 
 func _check(part: String) -> void:
@@ -253,6 +254,14 @@ func _try_start() -> void:
 			won = true
 			await _play_wait(snd.vroom)
 			_say("The %s lives after %d attempt(s). Subscribe!" % [car, tries])
+			
+	if won:
+		if tries == 1:
+			_call("FIRST TRY! Somebody check this mechanic for witchcraft!")
+		else:
+			_call(CALL_WIN.pick_random())
+	elif power > 0:
+		_commentate()
 
 	if not won and power <= 0:
 		over = true
@@ -366,3 +375,119 @@ func _build_sounds() -> void:
 func _on_resize() -> void:
 	var s := get_viewport_rect().size
 	layout.vertical = s.y > s.x
+	
+# ---------------- Play-by-play ----------------
+
+const CALL_CLOSE := [
+	"OH! So close! One problem left, folks!",
+	"She almost had it! Just one thing standing in the way!",
+	"The crowd is on its feet! One more fix!"
+]
+const CALL_MID := [
+	"Not yet! There's still work to do under that hood.",
+	"A brave effort. A bad result.",
+	"I've seen worse. Not often, but I've seen it."
+]
+const CALL_BAD := [
+	"Oh, that's ugly. That is UGLY.",
+	"Somebody call this thing's family.",
+	"The vehicle is winning, and it isn't even trying."
+]
+const CALL_WIN := [
+	"UNBELIEVABLE! IT LIVES!",
+	"Listen to that engine! Grown men are weeping!"
+]
+const WEIRD := [
+	"A chicken walks out from under the hood, judges you, and leaves.",
+	"The radio turns on by itself. It's only playing polka.",
+	"The glovebox pops open. It's full of ketchup packets.",
+	"The owner yells, \"Did you try wiggling it?\"",
+	"A raccoon in the back seat slow claps."
+]
+
+func _say(text: String, pitch := 1.0, rate := 1.0) -> void:
+	log_label.append_text(text + "\n\n")
+	if speak_on and voice_id != "":
+		DisplayServer.tts_speak(_plain(text), voice_id, 50, pitch, rate)
+
+
+func _call(line: String) -> void:
+	_say("[color=yellow]ANNOUNCER: %s[/color]" % line, 1.4, 1.2)
+
+
+func _commentate() -> void:
+	var broken := parts.values().count(false)
+	if broken == 1:
+		_call(CALL_CLOSE.pick_random())
+	elif broken == 2:
+		_call(CALL_MID.pick_random())
+	else:
+		_call(CALL_BAD.pick_random())
+	if power <= 30:
+		_call("That battery gauge is looking grim!")
+	if randf() < 0.3:
+		_say(WEIRD.pick_random())
+
+# ---------------- Backstories ----------------
+
+const STORIES := [
+	{"text": "It's been sitting in the woods for 20 years. A tree is trying to adopt it.", "bad": "filter"},
+	{"text": "The owner swears it ran when parked. He can't remember when that was.", "bad": "battery"},
+	{"text": "It suddenly quit one day, and the owner walked home and never spoke of it again.", "bad": "spark"},
+	{"text": "It was stored in a barn with half a tank of gas since the last century.", "bad": "fuel"},
+	{"text": "Someone left the headlights on. In 2009.", "bad": "battery"},
+	{"text": "It lost a bet with a mud puddle and has been pouting ever since.", "bad": "spark"},
+	{"text": "A family of mice has been paying rent on it for years.", "bad": "filter"}
+]
+
+# ---------------- Weather ----------------
+
+var weather_player: AudioStreamPlayer
+var weather_snd := {}
+
+const WEATHER_TEXT := {
+	"windy": "The wind is howling through the cracks.",
+	"rainy": "Rain is pouring down.",
+	"snowy": "Snow is falling. Everything is hushed."
+}
+
+
+func _build_weather() -> void:
+	weather_player = AudioStreamPlayer.new()
+	weather_player.volume_db = -24.0
+	add_child(weather_player)
+	weather_snd["windy"] = _ambience(0.04, 2.5, 0.7, 0.0)
+	weather_snd["rainy"] = _ambience(0.5, 0.5, 0.1, 0.002)
+	weather_snd["snowy"] = _ambience(0.015, 1.5, 0.4, 0.0)
+
+
+# smooth: lower = more muffled. swell: gusts. drops: raindrop chance.
+func _ambience(smooth: float, vol: float, swell: float, drops: float) -> AudioStreamWAV:
+	var n := RATE * 6
+	var fade := RATE / 2
+	var raw := PackedFloat32Array()
+	raw.resize(n + fade)
+	var low := 0.0
+	var drop := 0.0
+	for i in n + fade:
+		low = lerpf(low, randf() * 2.0 - 1.0, smooth)
+		if randf() < drops:
+			drop = 0.5
+		drop *= 0.97
+		var gust := 1.0 - swell * (0.5 + 0.5 * sin(TAU * 2.0 * i / n))
+		raw[i] = low * vol * gust + (randf() * 2.0 - 1.0) * drop
+	# blend the tail into the start so the loop is smooth
+	for i in fade:
+		raw[i] = lerpf(raw[n + i], raw[i], float(i) / fade)
+	raw.resize(n)
+	var w := _make_wav(raw)
+	w.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	w.loop_end = n
+	return w
+
+
+func _new_weather() -> void:
+	var kind: String = WEATHER_TEXT.keys().pick_random()
+	weather_player.stream = weather_snd[kind]
+	weather_player.play()
+	_say(WEATHER_TEXT[kind])
